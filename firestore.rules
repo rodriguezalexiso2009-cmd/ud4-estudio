@@ -1,0 +1,63 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function dentro() { return request.auth != null; }
+    function correoJefe() { return request.auth.token.get('email', '') == 'CORREO_JEFE' && request.auth.token.get('email_verified', false) == true; }
+    function esAdmin() { return dentro() && (correoJefe() || exists(/databases/$(database)/documents/admins/$(request.auth.uid))); }
+
+    function confirmado() { return dentro() && request.auth.token.get('email_verified', false) == true; }
+
+    function cita(c) { return /databases/$(database)/documents/citas/$(c); }
+    function deSuCita(id) {
+      let c = getAfter(cita(request.resource.data.cita)).data;
+      return c.uid == request.auth.uid && id in c.slots && id.split('_')[1] == c.fecha;
+    }
+    // como mucho 3 citas pendientes por cuenta: cada una ocupa un cupo
+    function citaValida(id) {
+      let d = request.resource.data;
+      let f = d.fecha.split('-');
+      return d.cupo in [0, 1, 2]
+        && d.email == request.auth.token.email
+        && getAfter(/databases/$(database)/documents/cupos/$(request.auth.uid + '_' + string(d.cupo))).data.cita == id
+        && d.nombre is string && d.nombre.size() >= 2 && d.nombre.size() <= 60
+        && d.tel is string && d.tel.matches('[0-9+ ]{9,15}')
+        && d.slots is list && d.slots.size() >= 1 && d.slots.size() <= 8
+        && d.finMs > request.time.toMillis()
+        && d.finMs >= timestamp.date(int(f[0]), int(f[1]), int(f[2])).toMillis()
+        && d.finMs < request.time.toMillis() + 10368000000;
+    }
+    match /cupos/{id} {
+      allow create, update: if confirmado()
+        && id in [request.auth.uid + '_0', request.auth.uid + '_1', request.auth.uid + '_2']
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(cita(request.resource.data.cita)).data.uid == request.auth.uid
+        && (resource == null || !exists(cita(resource.data.cita)) || get(cita(resource.data.cita)).data.finMs < request.time.toMillis());
+    }
+
+    match /huecos/{id} {
+      allow read: if true;
+      allow create: if dentro() && request.resource.data.uid == request.auth.uid && (esAdmin() || deSuCita(id));
+      allow update: if false;
+      allow delete: if dentro() && (resource.data.uid == request.auth.uid || esAdmin());
+    }
+    match /citas/{id} {
+      allow create: if dentro() && request.resource.data.uid == request.auth.uid && (esAdmin() || (confirmado() && citaValida(id)));
+      allow read, delete: if dentro() && (resource.data.uid == request.auth.uid || esAdmin());
+      allow update: if false;
+    }
+    // una reseña por cuenta confirmada; sin correo en el documento porque es público
+    match /resenas/{id} {
+      allow read: if true;
+      allow create, update: if confirmado() && id == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid','nombre','estrellas','texto','fecha'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.nombre is string && request.resource.data.nombre.size() >= 2 && request.resource.data.nombre.size() <= 40
+        && request.resource.data.estrellas in [1, 2, 3, 4, 5]
+        && request.resource.data.texto is string && request.resource.data.texto.size() >= 3 && request.resource.data.texto.size() <= 500
+        && request.resource.data.fecha is int && request.resource.data.fecha <= request.time.toMillis() + 300000;
+      allow delete: if dentro() && (request.auth.uid == id || esAdmin());
+    }
+    match /ajustes/{id} { allow read: if true; allow write: if esAdmin(); }
+    match /admins/{id}  { allow read: if dentro() && request.auth.uid == id; allow write: if false; }
+  }
+}
